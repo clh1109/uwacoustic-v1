@@ -46,8 +46,16 @@ if ~isscalar(cfg.dopplerFactor) || ~isfinite(cfg.dopplerFactor) || cfg.dopplerFa
     error('dopplerCompensate:InvalidDopplerFactor', 'dopplerFactor 必须为正数。');
 end
 
+%% 先去频偏：乘逆相位旋转因子 exp(-j*2*pi*Δf*t)
+% MODIFIED: 必须先旋转后重采样。若先重采样，残余频偏会随 alpha 缩放为
+% Δf/alpha，再按 Δf 旋转会留下 Δf*(1-1/alpha) 的系统残差；380.76 s
+% 帧长下该残差会累计十余个整周。
+tOriginal = (0:N-1).' / Fs;
+compPhasor = exp(-1j * 2 * pi * cfoTotalHz * tOriginal);
+baseband = baseband .* compPhasor;
+
+%% 再做时间轴重采样：信道 y[n]=x(a*n)，按 n/a 取样恢复标称时间轴
 if abs(cfg.dopplerFactor - 1) > 1e-8
-    % MODIFIED: 信道 y[n]=x(a*n)，接收端按 n/a 取样恢复原始时间轴。
     % 线性插值完全白盒，不依赖 Signal Processing Toolbox。
     compensatedLength = floor((N - 1) * cfg.dopplerFactor) + 1;
     sourceAxis = (0:N-1).';
@@ -55,21 +63,15 @@ if abs(cfg.dopplerFactor - 1) > 1e-8
     baseband = interp1(sourceAxis, baseband, targetAxis, 'linear', 0);
     N = length(baseband);
 end
-
-%% 构造时间轴
-t = (0:N-1).' / Fs;
-
-%% 窄带CFO补偿：乘逆相位旋转因子 exp(-j*2*pi*Δf*t)
-compPhasor = exp(-1j * 2 * pi * cfoTotalHz * t);
-basebandComp = baseband .* compPhasor;
+basebandComp = baseband;
 
 %% 输出辅助信息
 infoDop = struct();
 infoDop.cfoTotalHz = cfoTotalHz;
 infoDop.compHasor  = compPhasor;
-infoDop.method     = 'narrowband_phasor';
+infoDop.method     = 'phasor_only';
 if abs(cfg.dopplerFactor - 1) > 1e-8
-    infoDop.method = 'wideband_time_resample_plus_phasor';
+    infoDop.method = 'phasor_then_time_resample';
 end
 infoDop.dopplerFactor = cfg.dopplerFactor;
 infoDop.signalLen  = N;
@@ -77,10 +79,10 @@ infoDop.Fs         = Fs;
 
 %% 调试打印
 fprintf('========================================\n');
-fprintf('多普勒补偿（窄带CFO消除）完成\n');
-fprintf('  补偿总CFO = %.2f Hz（粗CFO + 精CFO）\n', cfoTotalHz);
+fprintf('多普勒补偿（先去频偏、后时间重采样）完成\n');
+fprintf('  补偿总CFO = %.2f Hz\n', cfoTotalHz);
 fprintf('  信号长度：%d 点 (%.3f s)\n', N, N/Fs);
-fprintf('  补偿方法：基带逆相位旋转\n');
+fprintf('  补偿方法：%s\n', infoDop.method);
 fprintf('========================================\n');
 
 end

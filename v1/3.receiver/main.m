@@ -40,49 +40,32 @@ if ~isfield(imgInfo,'blockGuardLen') || imgInfo.blockGuardLen < 1 || imgInfo.blo
     imgInfo.blockGuardLen = 192;
 end
 [DDCOUT,ddcDelay] = intermediateF2bb(rxFrameRaw,Fs,cfgBpf); %#ok<NASGU>
-[cfoFineHz,infoFine] = compCfoSync(DDCOUT,Fs,[]);
-% MODIFIED: 强多径时单段 M 序列可能产生伪峰。超过物理可跟踪范围时
-% 拒绝该精 CFO，避免把错误估计应用到整帧时间轴。
-if abs(cfoFineHz) > 200
-    cfoFineHz = 0;
-    infoFine.cfoFineHz = 0;
-    infoFine.rejectedAsUnreliable = true;
-end
-% MODIFIED: 宽带多普勒不仅改变相位，也会造成整帧时间轴伸缩。
-% 统一入口提供真实信道因子时优先使用它；手工运行旧链路时仍退回 CFO 估计。
+[cfoFineHz,infoFine] = compCfoSync(DDCOUT,Fs,struct('fc',cfgBpf.centerFrequency));
+% MODIFIED: 精估输出的是“总频偏”，不是残余频偏；不能再与粗估相加。
+% 二维搜索同时给出有效性标志，无效时回退粗估，避免把伪峰应用到整帧。
 cfgDoppler = struct();
-%if exist('channelInfo','var') && isfield(channelInfo,'dopplerFactor')
-    %cfgDoppler.dopplerFactor = channelInfo.dopplerFactor;
-%end
-total_cfo = cfoHz + cfoFineHz; %把粗估和精估的 CFO 相加
-
 carrier_freq = cfgBpf.centerFrequency; % 12000 Hz
-cfgDoppler.dopplerFactor = 1 + (total_cfo / carrier_freq);  %用载波频率反推多普勒因子 alpha = 1 + (Δf / fc)
+if isfield(infoFine,'valid') && infoFine.valid
+    total_cfo = cfoFineHz;
+    cfgDoppler.dopplerFactor = infoFine.dopplerFactor;
+else
+    total_cfo = cfoHz;
+    cfgDoppler.dopplerFactor = 1 + (total_cfo / carrier_freq);
+    infoFine.rejectedAsUnreliable = true;
+    fprintf('【警告】m 序列精估无效，回退粗 CFO = %.2f Hz\n', cfoHz);
+end
 
 %打印盲估结果，看看准不准
-fprintf('【盲接收】粗CFO = %.2f Hz, 精CFO = %.2f Hz, 反推 alpha = %.6f\n', ...
+fprintf('【盲接收】粗CFO = %.2f Hz, 精估总CFO = %.3f Hz, 采用 alpha = %.8f\n', ...
     cfoHz, cfoFineHz, cfgDoppler.dopplerFactor);
 
 [basebandComp,infoDop] = dopplerCompensate(DDCOUT,Fs,total_cfo,cfgDoppler); %#ok<NASGU>
 
 % 3. DFE 均衡，输出包含 m 序列训练段和数据段的符号序列。
 % MODIFIED: 仿真信道提供路径真值时，传入参考信道核用于可逆性验证。
-if exist('channelInfo','var')
-    [symEstOut,dfeInfo] = dfe_rls_pll(basebandComp,Fs,imgInfo,infoFsk,infoFine,[]);
-else
-    [symEstOut,dfeInfo] = dfe_rls_pll(basebandComp,Fs,imgInfo,infoFsk,infoFine);
-end
+% MODIFIED: 断开 channelInfo 透传，均衡器只使用盲估计结果。
+[symEstOut,dfeInfo] = dfe_rls_pll(basebandComp,Fs,imgInfo,infoFsk,infoFine,[]);
 dataSyms = symEstOut(dfeInfo.lenTrain+1:end);
-% MODIFIED: 强多径时优先使用逐块频域均衡结果；若结果幅度异常，
-% 回退到导频复增益校正，避免把未均衡的圆盘星座送入 LDPC。
-if isfield(dfeInfo,'frequencyEqualizedData')
-    frequencyData = dfeInfo.frequencyEqualizedData(:);
-    frequencyRms = sqrt(mean(abs(frequencyData).^2));
-    directRms = sqrt(mean(abs(dataSyms).^2));
-    if false && isfinite(frequencyRms) && frequencyRms > 0.2 && frequencyRms < 3.0
-        dataSyms = frequencyData;
-    end
-end
 
 % 4. QPSK 软解调并进行 88 x 88 块解交织。
 expectedSymbols = 7744 * imgInfo.nBlk / 2;

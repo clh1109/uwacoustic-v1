@@ -57,11 +57,15 @@ for i = 1:num_scenarios
     close all;
 
     % 配置信道
+    % MODIFIED: 必须走 profileOverrides。environmentProfile='stable' 会在
+    % uwacoustic_channel 内部无条件覆盖 pathDelays/relativeVelocity/snrDb，
+    % 直接赋值会被静默吃掉，导致 10 个场景全部退化成 stable。
     cfgChannel = default_uwacoustic_config(Fs);
-    cfgChannel.snrDb = s.snr;
-    cfgChannel.relativeVelocity = s.v;
-    cfgChannel.pathDelays = s.tau;
-    cfgChannel.pathGainsDb = s.pdb;
+    cfgChannel.profileOverrides = struct( ...
+        'snrDb', s.snr, ...
+        'relativeVelocity', s.v, ...
+        'pathDelays', s.tau, ...
+        'pathGainsDb', s.pdb);
     cfgChannel.randomSeed = i;
 
     [rxChannel, channelInfo] = uwacoustic_channel(txFrame, Fs, cfgChannel);
