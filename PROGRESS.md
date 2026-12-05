@@ -308,3 +308,9 @@ RTL 约束（贯穿全程）：FFT 长度固定（8192）、整数倍抽取、Fa
 - v=±1 m/s 粗估误差约 3 Hz：该速度下拍频调频率仅 42~67 Hz/s，二次项相位总量 <2 rad，拟合条件数差。对 FSK 帧头（频差 100 Hz）无影响。
 - `lfm_sync` 的 ±30 采样起点偏差现已可量化（`infoCfo.startOffsetSamples`），本轮未改 `lfm_sync`；该偏差对 DFE 影响有限（DFE 自己做逐块搜索）。
 - 诊断与测试脚本集中在 `WP6_Trace/`：`diag_beat_wp6`、`diag_beat_source_wp6`、`diag_delay_wp6`、`diag_ideal_wp6`、`diag_alpha_search_wp6`、`diag_realchain_wp6`、`test_estCfoRough_wp6`、`test_fullchain_wp6`、`test_multipath_wp6`、`test_highspeed_wp6`。
+
+### 推送记录
+
+- 2026-12-05：WP6 改动已通过 GitHub API 推送至 `main`，提交 `245a193725ce1e025422df24ea7ced062425c25c`（父提交 `a810c7e`）。本次推送 19 个文件：2 个源码修改 + 新增 `PROGRESS.md`、`WP4_PLAN.md`、`WP6_Trace/`（含诊断/测试脚本、备份、`sync_check.py`、`push_github.py`）。远端共 79 个文件，逐文件 blob SHA 核验一致。
+- 跳过 `v1/1.transmitter/G_matrix.mat`：仅 MAT 文件头偏移 52 处的时间戳变化，数据段 166207 字节与远端逐字节相同，不构成实质变更。
+- 推送通道：本机 `github.com` 不可达（连接超时），`api.github.com` 可用，故走 Git Data API（blob → tree → commit → ref）。令牌从 Windows 凭据管理器经 `git credential fill` 读取，不落盘、不打印。
