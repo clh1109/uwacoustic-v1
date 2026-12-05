@@ -8,18 +8,33 @@ function [cfoHz, infoCfo] = estCfoRough(rxFrame, Fs, info, cfg)
 %     cfg     - 配置结构体，传 [] 使用默认
 %   输出：
 %     cfoHz   - 估计的载波频偏 (Hz)，约等于 fc*(dopplerFactor-1)
-%     infoCfo - 辅助信息结构体：
+%     infoCfo - 辅助信息结构体，主要字段：
 %               .cfoHz / .dopplerFactor / .velocity / .corrPeak
-%               .beat（解线频拍频）.freqAxis .beatSpectrum .cfgUsed
+%               .beat / .freqAxis / .beatSpectrum / .cfgUsed
+%               .cfoFromPeakHz      - 旧口径（拍频频谱取峰）结果，仅作对照
+%               .alphaRough         - 由拍频调频率反推的宽带多普勒因子
+%               .chirpRateHzPerSec  - 拍频调频率实测值
+%               .startOffsetSamples - 由第二遍单频拍频反推的帧起点偏差
+%               .refinePasses / .fitSampleCount / .method
 %
-%   原理：水声信道对整帧施加宽带多普勒，接收 LFM 相对本地参考存在频移。
-%   对接收 LFM 段做解析化后，与本地 LFM 参考的"相位共轭"相乘（解线频），
-%   残留为近似单频的拍频信号；其 FFT 峰值频率即为粗多普勒频偏。
-%   数学公式：
-%       beat(t) = A * exp(j*2π*Δf*t) + noise，其中 Δf = CFO
-%       利用 FFT 估计 Δf 的精度 ≈ Fs / N_fft（约 10Hz 量级）
-%   说明：本步为"粗"估计，分辨率约 Fs/N_lfm（=10 Hz 量级）；
-%        后续 m 序列模块做精 CFO 细化。
+%   原理：水声信道对整帧施加宽带多普勒 y(t)=x(alpha*t)。接收 LFM 与本地
+%   参考解线频后，残留拍频不是单频，而是「一次项 + 二次项」的调频信号：
+%     beatPhase(t) = 2*pi*[ fc*(alpha-1)*t + 0.5*k*(alpha^2-1)*t^2 ]
+%                    + 2*pi*k*deltaT*t
+%   其中 deltaT 为帧起点偏差引入的时移，只污染一次项（线性项）；二次项
+%   0.5*k*(alpha^2-1) 与起点偏差无关。
+%
+%   MODIFIED (WP6) 因此不再用「拍频频谱取峰」估 CFO：该做法把一次项整体
+%   当作 CFO，一旦 lfm_sync 的帧起点在多普勒下有偏差（实测 v=±3 m/s 时约
+%   ±33 采样，折算 ±34 Hz），就会把真实 CFO 完全抵消，输出恒定落在 DC
+%   附近。本版改为：
+%     1) 对拍频相位做二次多项式拟合，取二次项反推 alpha：
+%            chirpRate = k*(alpha^2-1)，alpha = sqrt(1 + chirpRate/k)
+%        CFO 由 cfo = fc*(alpha-1) 给出，对起点偏差免疫；
+%     2) 用 alpha 把接收段重采样回标称时间轴，第二遍解线频后拍频退化为
+%        单频，其频率 = k*deltaT/Fs，据此反推帧起点偏差，供诊断使用；
+%     3) 二次拟合不可信时回退到「拍频频谱取峰」旧口径，保证不输出荒谬值。
+%   输出仍为标量 CFO，不改变任何数据数组长度，下游维度契约不变。
 
 if nargin < 2 || isempty(Fs)
     error('estCfoRough:MissingFs', '必须传入采样率 Fs。');
@@ -36,42 +51,85 @@ validate_config(cfg, Fs);
 
 % 取 fc：优先 info.config.centerFrequency（与 BPF/LFM 同源），否则 cfg.fc
 if isfield(info, 'config') && isfield(info.config, 'centerFrequency')
-    fc = info.config.centerFrequency;
+    roughFc = info.config.centerFrequency;
 else
-    fc = cfg.fc;
+    roughFc = cfg.fc;
 end
 
 rxFrame = rxFrame(:);
-T_lfm = cfg.T_lfm;
-B_lfm = cfg.B_lfm;
-lfmLen = round(T_lfm * Fs);
-if numel(rxFrame) < lfmLen
+roughTLfm = cfg.T_lfm;
+roughBLfm = cfg.B_lfm;
+rghLfmLenNominal = round(roughTLfm * Fs);
+if numel(rxFrame) < rghLfmLenNominal
     error('estCfoRough:ShortFrame', ...
-        'rxFrame 长度 %d 不足一个 LFM 段 %d 点。', numel(rxFrame), lfmLen);
+        'rxFrame 长度 %d 不足一个 LFM 段 %d 点。', numel(rxFrame), rghLfmLenNominal);
 end
 
-rxLfm = rxFrame(1:lfmLen);
+% --- 本地 LFM 参考（标称长度，与 frameGenerate 同公式）---
+roughTimeAxis = (0:rghLfmLenNominal-1).' / Fs;
+roughChirpRate = roughBLfm / roughTLfm;
+roughRefPhase = 2*pi * (roughFc * roughTimeAxis + 0.5 * roughChirpRate * roughTimeAxis.^2);
 
-% --- 本地 LFM 参考（与 frameGenerate 同公式）---
-t = (0:lfmLen-1).' / Fs;
-k_lfm = B_lfm / T_lfm;
-refPhase = 2*pi * (fc * t + 0.5 * k_lfm * t.^2);
+% --- 第一遍：标称段解线频，二次相位拟合反推 alpha ---
+rghSegFirst = rxFrame(1:rghLfmLenNominal);
+[rghPeakFirst, rghBeatFirst, rghSpecFirst, rghFreqFirst] = ...
+    dechirp_spectrum(rghSegFirst, roughRefPhase, Fs);
+rghCfoFromPeak = peak_to_cfo(rghSpecFirst, Fs, cfg.peakInterpEnable);
 
-% --- 解析信号 ---
-rxAna = analytic_signal(rxLfm);
+[rghChirpMeas, rghFitOk, rghFitCount, rghFitResidual] = ...
+    beat_chirp_rate(rghBeatFirst, Fs, cfg.fitEdgeRatio);
 
-% --- 解线频：乘参考相位共轭，残留即多普勒拍频（近似单频）---
-beat = rxAna .* exp(-1j * refPhase);
+rghAlphaRough = 1;
+rghCfoFinal = rghCfoFromPeak;
+rghMethod = 'peak';
+% 门控：拟合残差过大（低信噪比下相位被噪声带偏）或反推 alpha 越界时，
+% 判定调频率不可信，回退到取峰口径。
+if rghFitOk && rghFitResidual <= cfg.maxFitResidualRad
+    rghAlphaCand = sqrt(1 + rghChirpMeas / roughChirpRate);
+    if isreal(rghAlphaCand) && isfinite(rghAlphaCand) ...
+            && abs(rghAlphaCand - 1) <= cfg.alphaGuardDeviation
+        rghAlphaRough = rghAlphaCand;
+        rghCfoFinal = roughFc * (rghAlphaRough - 1);
+        rghMethod = 'chirpRate';
+    end
+end
 
-% --- FFT 找拍频峰值（含符号）---
-N = lfmLen;
-Bspec = fft(beat);
-freqAxis = fft_freq(N, Fs);
-[corrPeak, idx] = max(abs(Bspec));
-cfoHz = freqAxis(idx);
+% --- 第二遍：按 alpha 重采样回标称时间轴，拍频退化为单频，反推帧起点偏差 ---
+rghStartOffsetSamples = NaN;
+rghLfmLenScaled = rghLfmLenNominal;
+rghResampleApplied = false;
+rghPassUsed = 1;
+rghBeatFinal = rghBeatFirst;
+rghSpecFinal = rghSpecFirst;
+if strcmp(rghMethod, 'chirpRate')
+    rghLfmLenScaled = round(rghLfmLenNominal / rghAlphaRough);
+    rghLfmLenScaled = min(max(rghLfmLenScaled, ...
+        round(cfg.refineMinSegmentRatio * rghLfmLenNominal)), numel(rxFrame));
+    if rghLfmLenScaled ~= rghLfmLenNominal
+        rghSrcAxis = (1:rghLfmLenScaled).';
+        rghDstAxis = 1 + (0:rghLfmLenNominal-1).' / rghAlphaRough;
+        rghDstAxis = min(rghDstAxis, rghLfmLenScaled);
+        rghSegAligned = interp1(rghSrcAxis, rxFrame(1:rghLfmLenScaled), rghDstAxis, 'linear', 0);
+        rghSegAligned = rghSegAligned(:);
+        rghResampleApplied = true;
+        [~, rghBeatAligned, rghSpecAligned] = ...
+            dechirp_spectrum(rghSegAligned, roughRefPhase, Fs);
+        rghResidualHz = peak_to_cfo(rghSpecAligned, Fs, cfg.peakInterpEnable);
+        rghStartOffsetSamples = rghResidualHz * Fs / roughChirpRate;
+        rghPassUsed = 2;
+        rghBeatFinal = rghBeatAligned;
+        rghSpecFinal = rghSpecAligned;
+    end
+end
+
+cfoHz = rghCfoFinal;
+corrPeak = rghPeakFirst;
+beat = rghBeatFinal;
+freqAxis = rghFreqFirst;
+Bspec = rghSpecFinal;
 
 % --- 等效宽带多普勒因子与径向速度（cfoHz ≈ fc*(alpha-1)）---
-dopplerFactor = 1 + cfoHz / fc;
+dopplerFactor = 1 + cfoHz / roughFc;
 velocity = (dopplerFactor - 1) * cfg.soundSpeed;
 
 infoCfo = struct();
@@ -82,22 +140,95 @@ infoCfo.corrPeak = corrPeak;
 infoCfo.beat = beat;
 infoCfo.freqAxis = freqAxis;
 infoCfo.beatSpectrum = abs(Bspec);
-infoCfo.fc = fc;
+infoCfo.fc = roughFc;
+infoCfo.cfoFromPeakHz = rghCfoFromPeak;
+infoCfo.alphaRough = rghAlphaRough;
+infoCfo.chirpRateHzPerSec = rghChirpMeas;
+infoCfo.startOffsetSamples = rghStartOffsetSamples;
+infoCfo.lfmLenScaled = rghLfmLenScaled;
+infoCfo.resampleApplied = rghResampleApplied;
+infoCfo.refinePasses = rghPassUsed;
+infoCfo.fitSampleCount = rghFitCount;
+infoCfo.fitResidualRad = rghFitResidual;
+infoCfo.method = rghMethod;
 infoCfo.cfgUsed = cfg;
 
-fprintf('CFO 粗估计完成\n');
-fprintf('  LFM 段长度：%d 点 (%.3f s)\n', lfmLen, T_lfm);
-fprintf('  粗 CFO = %.2f Hz，多普勒因子 = %.6f，等效径向速度 = %.3f m/s\n', ...
-        cfoHz, dopplerFactor, velocity);
-fprintf('  估计分辨率 ≈ %.2f Hz（后续 m 序列做精估计）\n', Fs / lfmLen);
+fprintf('CFO 粗估计完成（方法：%s）\n', rghMethod);
+fprintf('  拍频调频率 %.1f Hz/s（拟合残差 %.3f rad）-> alpha = %.6f -> 粗 CFO = %.2f Hz\n', ...
+        rghChirpMeas, rghFitResidual, rghAlphaRough, cfoHz);
+fprintf('  对照：拍频频谱取峰口径 = %.2f Hz\n', rghCfoFromPeak);
+fprintf('  帧起点偏差估计 = %.1f 采样（段长 %d，重采样=%d，轮次=%d）\n', ...
+        rghStartOffsetSamples, rghLfmLenScaled, rghResampleApplied, rghPassUsed);
+fprintf('  多普勒因子 = %.6f，等效径向速度 = %.3f m/s\n', dopplerFactor, velocity);
+fprintf('  调频率分辨率 %.1f Hz/s 对应 CFO 分辨率约 %.2f Hz\n', ...
+        cfg.chirpRateResolution, roughFc / (2 * roughChirpRate) * cfg.chirpRateResolution);
 end
 
 %% ---------------- 子函数 ----------------
+function [peakOut, beatOut, specOut, freqOut] = dechirp_spectrum(rxSeg, refPhase, Fs)
+%DECHIRP_SPECTRUM 解线频并返回拍频、幅度谱与频率轴。
+rxSeg = rxSeg(:);
+beatOut = analytic_signal(rxSeg) .* exp(-1j * refPhase);
+specOut = abs(fft(beatOut));
+freqOut = fft_freq(numel(beatOut), Fs);
+peakOut = max(specOut);
+end
+
+function cfoOut = peak_to_cfo(specIn, Fs, interpEnable)
+%PEAK_TO_CFO 幅度谱取峰（可选抛物线插值）换算为有符号频率。
+segLen = numel(specIn);
+[~, peakIdx] = max(specIn);
+deltaBin = 0;
+if interpEnable && segLen >= 3
+    idxLeft = mod(peakIdx - 2, segLen) + 1;
+    idxRight = mod(peakIdx, segLen) + 1;
+    denomCurv = specIn(idxLeft) - 2 * specIn(peakIdx) + specIn(idxRight);
+    if abs(denomCurv) > eps
+        deltaBin = 0.5 * (specIn(idxLeft) - specIn(idxRight)) / denomCurv;
+        deltaBin = min(max(deltaBin, -0.5), 0.5);
+    end
+end
+cfoOut = (peakIdx - 1 + deltaBin) * Fs / segLen;
+if cfoOut > Fs/2
+    cfoOut = cfoOut - Fs;
+end
+end
+
+function [chirpRateOut, fitOk, fitCount, residualRms] = beat_chirp_rate(beatIn, Fs, edgeRatio)
+%BEAT_CHIRP_RATE 对拍频相位做二次拟合，返回调频率（Hz/s）与拟合残差。
+%   拍频相位 = 2*pi*[a + b*n + c*n^2]，调频率 = 2*c*Fs^2/(2*pi) = c*Fs^2/pi。
+%   去掉两端 edgeRatio 比例的样本，避开解析信号与补零的边界效应。
+beatIn = beatIn(:);
+segLen = numel(beatIn);
+fitCount = 0;
+chirpRateOut = 0;
+residualRms = inf;
+fitOk = false;
+edgeLen = max(1, round(edgeRatio * segLen));
+if segLen - 2 * edgeLen < 256
+    return;
+end
+phaseVec = unwrap(angle(beatIn));
+fitIdx = (edgeLen+1:segLen-edgeLen).';
+phaseFit = phaseVec(fitIdx);
+polyCoeff = polyfit(fitIdx, phaseFit, 2);
+chirpRateOut = polyCoeff(1) * Fs^2 / pi;
+fitCount = numel(fitIdx);
+residualRms = sqrt(mean((phaseFit - polyval(polyCoeff, fitIdx)).^2));
+fitOk = isfinite(chirpRateOut);
+end
+
 function cfg = default_cfo_config()
 cfg.fc         = 12000;   % 载波频率 (Hz)
 cfg.T_lfm      = 0.1;     % LFM 持续时间 (s)
 cfg.B_lfm      = 5000;    % LFM 扫频带宽 (Hz)
 cfg.soundSpeed = 1500;    % 声速 (m/s)，用于换算径向速度
+cfg.alphaGuardDeviation = 0.01;  % |alpha-1| 上限保护（约 ±15 m/s）
+cfg.refineMinSegmentRatio = 0.9; % 缩放段长下限占标称长度的比例
+cfg.peakInterpEnable = true;     % 抛物线峰值插值开关
+cfg.fitEdgeRatio = 0.1;          % 二次拟合两端剔除比例
+cfg.maxFitResidualRad = 0.8;     % 二次拟合残差门限（rad），超限判为不可信
+cfg.chirpRateResolution = 1.0;   % 调频率可分辨量（Hz/s），用于换算 CFO 分辨率
 end
 
 function cfg = merge_config(defaults, supplied)
@@ -110,7 +241,7 @@ end
 
 function validate_config(cfg, Fs)
 if ~isscalar(Fs) || ~isfinite(Fs) || Fs <= 0
-    error('estCfoRough:InvalidFs', 'Fs 必须为正数标量。');
+    error('estCfoRough:InvalidFs', 'Fs 必须为正数。');
 end
 if ~isscalar(cfg.fc) || cfg.fc <= 0
     error('estCfoRough:InvalidFc', 'fc 必须为正数。');
@@ -120,6 +251,17 @@ if ~isscalar(cfg.T_lfm) || cfg.T_lfm <= 0
 end
 if ~isscalar(cfg.B_lfm) || cfg.B_lfm <= 0
     error('estCfoRough:InvalidBlfm', 'B_lfm 必须为正数。');
+end
+if ~isscalar(cfg.alphaGuardDeviation) || cfg.alphaGuardDeviation <= 0 ...
+        || cfg.alphaGuardDeviation >= 1
+    error('estCfoRough:InvalidAlphaGuard', 'alphaGuardDeviation 必须在 (0,1)。');
+end
+if ~isscalar(cfg.refineMinSegmentRatio) || cfg.refineMinSegmentRatio <= 0 ...
+        || cfg.refineMinSegmentRatio > 1
+    error('estCfoRough:InvalidSegmentRatio', 'refineMinSegmentRatio 必须在 (0,1]。');
+end
+if ~isscalar(cfg.fitEdgeRatio) || cfg.fitEdgeRatio < 0 || cfg.fitEdgeRatio >= 0.4
+    error('estCfoRough:InvalidEdgeRatio', 'fitEdgeRatio 必须在 [0,0.4)。');
 end
 end
 

@@ -195,10 +195,14 @@ cfg.R_fsk        = 100;     % FSK 符号率（定位 FSK 段长度）
 cfg.numMetaBits  = 96;      % FSK 帧头比特数
 cfg.fc           = 12000;   % 载波频率，用于候选频偏预旋转
 cfg.rrcAlpha     = 0.25;    % RRC 滚降，与发射端一致
-% 二维搜索范围：0.996~1.004 覆盖 ±6 m/s（c=1500 m/s）；步进 1e-4
+% 二维搜索范围：0.99~1.01 覆盖 ±15 m/s（c=1500 m/s）；步进 1e-4
 % 使候选残余频偏在 0.17 s 内小于 0.21 周，保证相干累加不塌陷。
-cfg.alphaMin     = 0.996;
-cfg.alphaMax     = 1.004;
+% MODIFIED (WP6): 由 0.996~1.004（±6 m/s）扩到 0.99~1.01（±15 m/s）。
+% 原因：estCfoRough 依赖单段上扫 LFM，存在距离-多普勒耦合，三径以上无法
+% 给出可靠粗 CFO，不能作为兜底；精估必须自行覆盖全速域，避免速度超界时
+% 锁在网格边界后回退到无效粗估。
+cfg.alphaMin     = 0.99;
+cfg.alphaMax     = 1.01;
 cfg.alphaStep    = 1e-4;
 cfg.delayRadius  = 80;      % 第一轮延迟搜索半径（采样点）
 cfg.delayFallback = 256;    % 多径兜底搜索半径
